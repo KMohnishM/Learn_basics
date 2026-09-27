@@ -1,110 +1,97 @@
-# Advanced RAG - Cheatsheet
+# Module 3: Advanced RAG Cheatsheet
 
 ## Advanced Chunking Strategies Decision Matrix
 
-| Strategy | Best For | Pros | Cons |
+| Strategy | When to Use | Pros | Cons |
 | :--- | :--- | :--- | :--- |
-| **Fixed-Size (Naive)** | Prototypes, basic articles | Fast, easy to implement | Destroys semantic context, cuts sentences |
-| **Semantic Chunking** | Narrative text, reports | Keeps topics/ideas unified | Computationally expensive (embeds every sentence) |
-| **Parent-Child (Hierarchical)** | Complex docs, mixed topics | High precision search + deep context | Complex to orchestrate, higher DB storage |
-| **AST / Code Chunking** | Software repositories, code | Preserves functions, classes | Requires language-specific parsers |
-| **Late Chunking (Jina)** | Long-form contiguous text | Retains global context in embeddings | Requires specialized models, high compute at index |
-
----
+| Naive Fixed-Size | Quick prototyping | Extremely fast, zero parsing logic | Breaks semantic boundaries |
+| Recursive Character | General purpose documents | Balances size and sentence integrity | Doesn't respect complex structures |
+| Semantic Chunking | High-density semantic texts | Chunks by meaning, excellent coherence | Computationally expensive (embeddings) |
+| Parent-Document | Detailed contextual retrieval | Precise search, full LLM context | Requires complex mapping |
+| AST/Document-Specific | Codebases, Markdown, HTML | Respects syntactical structure | Hard to implement |
 
 ## Hybrid Search & RRF Formula Reference
 
-### When to use which search?
-- **Dense Vector Search (Cosine Similarity):** Queries with synonyms, abstract concepts, "how to" questions.
-- **Sparse Lexical Search (BM25):** Exact IDs, specific model numbers, acronyms, out-of-vocabulary terms.
+**Hybrid Search** combines two disparate retrieval methods to maximize recall:
+1. **Dense Retrieval** (Semantic Vector Search)
+2. **Sparse Retrieval** (BM25 Lexical Keyword Search)
 
-### Reciprocal Rank Fusion (RRF) Formula
-Combines the rankings of multiple search algorithms without worrying about disparate score scales.
+**Reciprocal Rank Fusion (RRF)**:
+A non-parametric method to combine ranked lists without needing normalized scores.
 
-```text
-RRF_Score(document) = Σ [ 1 / ( k + Rank_in_list_i ) ]
+Formula:
+$$ RRF(d) = \sum_{m \in M} \frac{1}{k + r_m(d)} $$
 
-Where:
-- k = Smoothing constant (typically set to 60)
-- Rank = The 1-based index of the document in the specific result list
-```
-
----
+*   $d$: The document being scored.
+*   $M$: The set of retrieval methods (e.g., Dense, Sparse).
+*   $r_m(d)$: The rank of document $d$ retrieved by method $m$.
+*   $k$: A smoothing constant (commonly set to 60).
 
 ## Two-Stage Retrieval (Dense + Sparse + Reranker) Python Template
 
 ```python
 from qdrant_client import QdrantClient
+from qdrant_client.models import PointStruct, VectorParams, Distance
 from sentence_transformers import CrossEncoder
 
-# 1. Initialize Clients
-qdrant = QdrantClient("localhost", port=6333)
-reranker = CrossEncoder('cross-encoder/ms-marco-MiniLM-L-6-v2')
+client = QdrantClient(":memory:")
+reranker = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
 
-def robust_search(query: str, top_k: int = 5):
-    # Stage 1a: Fast Dense Search (Top 50)
-    dense_results = qdrant.search(
-        collection_name="docs",
-        query_vector=dense_embed(query),
-        limit=50
+def hybrid_search(query: str, top_k: int = 100):
+    # Assume get_dense_vector and get_bm25_sparse_vector are defined
+    dense_vec = get_dense_vector(query)
+    sparse_vec = get_bm25_sparse_vector(query)
+    
+    dense_results = client.search(
+        collection_name="docs", query_vector=dense_vec, limit=top_k
+    )
+    sparse_results = client.search(
+        collection_name="docs", query_vector=sparse_vec, limit=top_k
     )
     
-    # Stage 1b: Fast Sparse Search (Top 50)
-    sparse_results = qdrant.search(
-        collection_name="docs",
-        query_vector=sparse_embed(query),
-        limit=50
-    )
+    # RRF Implementation
+    rrf_scores = {}
+    for rank, hit in enumerate(dense_results):
+        rrf_scores[hit.id] = rrf_scores.get(hit.id, 0) + 1 / (60 + rank + 1)
+    for rank, hit in enumerate(sparse_results):
+        rrf_scores[hit.id] = rrf_scores.get(hit.id, 0) + 1 / (60 + rank + 1)
+        
+    sorted_candidates = sorted(rrf_scores.keys(), key=lambda x: rrf_scores[x], reverse=True)[:50]
+    return sorted_candidates
+
+def two_stage_retrieval(query: str):
+    candidates = hybrid_search(query)
+    documents = [get_doc_by_id(cid) for cid in candidates]
     
-    # Stage 1c: Combine with RRF
-    merged_candidates = rrf_merge(dense_results, sparse_results, k=60)
-    top_candidates = [doc.payload['text'] for doc in merged_candidates[:50]]
-    
-    # Stage 2: Cross-Encoder Reranking
-    pairs = [[query, doc] for doc in top_candidates]
+    # Reranking with Cross-Encoder
+    pairs = [[query, doc] for doc in documents]
     scores = reranker.predict(pairs)
     
-    # Sort by Cross-Encoder scores
-    scored_docs = sorted(zip(scores, top_candidates), key=lambda x: x[0], reverse=True)
-    return [doc for score, doc in scored_docs[:top_k]]
+    reranked = [doc for _, doc in sorted(zip(scores, documents), reverse=True)]
+    return reranked[:5]
 ```
-
----
 
 ## Self-RAG & CRAG Architecture Flowchart
 
 ```text
-========================================================================
-                      CORRECTIVE RAG (CRAG) FLOW
-========================================================================
-
- [ User Query ] 
-       │
-       ▼
- [ Vector Database Search ]  --> Retrieves top K documents
-       │
-       ▼
- [ Retrieval Evaluator LLM ] --> Grades relevance of docs
-       │
-       ├────► (Score: CORRECT) ───► [ Generator LLM ] ──► Final Answer
-       │
-       ├────► (Score: INCORRECT) ─► [ Web Search API ] ──► [ Generator LLM ] ──► Final Answer
-       │                            (Discard internal docs)
-       │
-       └────► (Score: AMBIGUOUS) ─► [ Query Reformulation ] 
-                                           │
-                                           ▼
-                                 [ Web Search + Vector DB ] ──► [ Generator LLM ] ──► Final Answer
-
-========================================================================
-                      SELF-RAG REFLECTION TOKENS
-========================================================================
-
-Input: "What is the capital of France?"
-Model Output stream:
-1. [Retrieve]           <-- Model pauses, triggers external DB search
-2. (System injects DB results into context)
-3. [Relevant]           <-- Model confirms the retrieved doc is helpful
-4. "The capital of France is Paris."
-5. [Fully Supported]    <-- Model confirms the generated sentence matches the doc
+User Query
+    |
+    v
+[Retriever] <------------------------------------+
+    |                                            |
+    v                                            |
+[Retrieval Evaluator (Reflection Tokens)]        |
+    |                                            |
+    +--> Is Ambiguous / Low Confidence?          |
+    |       |--> [Web Search Fallback (CRAG)] ---+
+    |
+    +--> Is Relevant?
+            |--> [LLM Generator]
+                    |
+                    v
+            [Faithfulness Evaluator]
+                    |
+                    +--> Supported? --> [Final Response]
+                    |
+                    +--> Hallucinated? -> [Reject / Rewrite]
 ```

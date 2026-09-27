@@ -1,600 +1,565 @@
-# Advanced RAG Architectures and Patterns
+# Module 3: Advanced Retrieval-Augmented Generation (RAG)
 
-## Introduction to Advanced RAG
+Welcome to Module 3 of the Prompt Engineering & Advanced Reasoning curriculum. In this module, we will move beyond naive vector search and explore production-grade architecture patterns required to build highly accurate, hallucination-resistant, and context-aware RAG pipelines. 
 
-Retrieval-Augmented Generation (RAG) is a critical pattern for grounding Large Language Models in external knowledge. While naive RAG (chunking text into fixed sizes, embedding with a single model, and retrieving top-k via cosine similarity) works for prototypes, it fails frequently in production. This module covers advanced techniques to improve retrieval precision, recall, and context synthesis.
+RAG is fundamentally a data engineering problem disguised as an AI problem. An LLM is only as intelligent as the context it is provided. If your retrieval engine surfaces fragmented, irrelevant, or out-of-context data, the LLM will confidently generate incorrect answers. To solve this, we must optimize every phase of the pipeline: from how documents are chunked, to how queries are interpreted, to how retrieved candidates are reranked, and finally, how the LLM evaluates the results before showing them to the user.
 
-### 1. Advanced Chunking Strategies
+---
 
-The first step in any RAG pipeline is document processing. Naive fixed-size chunking (e.g., 500 tokens with 50-token overlap) often splits concepts arbitrarily, destroying semantic context.
+## 1. Advanced Chunking Strategies
 
-#### Semantic Chunking
-Semantic chunking uses an embedding model to determine chunk boundaries based on semantic similarity rather than token counts. It looks at sentences or paragraphs, embeds them, and calculates cosine similarity between adjacent units. When similarity drops below a threshold, a new chunk is started.
+The most common point of failure in beginner RAG pipelines is naive fixed-size chunking. 
+
+### The Limitations of Naive Fixed-Character Chunking
+Naive chunkers split text arbitrarily based on character count (e.g., exactly every 500 characters). This strategy is blind to semantic boundaries.
+*   **Splitting Sentences:** It frequently slices a sentence in half, destroying the grammatical structure.
+*   **Orphaned Context:** If paragraph 1 introduces "Project Apollo" and paragraph 2 discusses its budget, a split between them results in paragraph 2 lacking the critical subject context.
+*   **Destroying Semantic Units:** Code blocks, tables, and lists are shattered, rendering them incomprehensible to the LLM.
+
+### Recursive Character Chunking
+To mitigate the worst effects of fixed chunking, we use hierarchical splitters. A Recursive Character Text Splitter tries to split on the largest logical boundary first (like double newlines `\n\n`), and only falls back to smaller boundaries if the chunk is still too large.
+
+```python
+from langchain.text_splitter import RecursiveCharacterTextSplitter
+
+text = """
+Your massive enterprise document goes here. 
+It might contain multiple sections, tables, and paragraphs.
+"""
+
+# Hierarchical splitting prioritizing paragraph breaks, then lines, then spaces
+text_splitter = RecursiveCharacterTextSplitter(
+    separators=["\n\n", "\n", " ", ""],
+    chunk_size=1000,
+    chunk_overlap=200,
+    length_function=len,
+    is_separator_regex=False
+)
+
+chunks = text_splitter.split_text(text)
+for i, chunk in enumerate(chunks):
+    print(f"Chunk {i+1} Length: {len(chunk)} characters")
+```
+
+### Semantic Chunking
+Semantic chunking abandons character limits entirely. Instead, it computes the embedding for every single sentence in a document. It then calculates the cosine distance between consecutive sentences. If the semantic distance spikes past a certain threshold (e.g., the 95th percentile of all distances in the document), the system identifies a topic shift and creates a split.
 
 ```python
 import numpy as np
-from sentence_transformers import SentenceTransformer
 from sklearn.metrics.pairwise import cosine_similarity
+from sentence_transformers import SentenceTransformer
 
-def semantic_chunking(text, threshold=0.75):
-    # Split text into sentences
-    import re
-    sentences = re.split(r'(?<=[.!?]) +', text)
+model = SentenceTransformer('all-MiniLM-L6-v2')
+
+def semantic_chunking(text: str, percentile_threshold: float = 95.0):
+    # 1. Split into raw sentences using simple heuristics (in production, use NLTK/Spacy)
+    sentences = text.replace('!', '.').replace('?', '.').split('.')
+    sentences = [s.strip() for s in sentences if len(s.strip()) > 10]
     
-    model = SentenceTransformer('all-MiniLM-L6-v2')
+    if not sentences:
+        return []
+        
+    # 2. Embed all sentences
     embeddings = model.encode(sentences)
+    
+    # 3. Calculate consecutive distances
+    distances = []
+    for i in range(len(embeddings) - 1):
+        sim = cosine_similarity([embeddings[i]], [embeddings[i+1]])[0][0]
+        distances.append(1 - sim) # Cosine distance
+        
+    # 4. Find split points based on threshold
+    threshold = np.percentile(distances, percentile_threshold)
     
     chunks = []
     current_chunk = [sentences[0]]
     
-    for i in range(1, len(sentences)):
-        sim = cosine_similarity([embeddings[i-1]], [embeddings[i]])[0][0]
-        if sim >= threshold:
-            current_chunk.append(sentences[i])
+    for i, dist in enumerate(distances):
+        if dist > threshold:
+            # Topic shift detected, close the current chunk
+            chunks.append(". ".join(current_chunk) + ".")
+            current_chunk = [sentences[i+1]]
         else:
-            chunks.append(" ".join(current_chunk))
-            current_chunk = [sentences[i]]
+            current_chunk.append(sentences[i+1])
             
     if current_chunk:
-        chunks.append(" ".join(current_chunk))
+        chunks.append(". ".join(current_chunk) + ".")
         
     return chunks
+    
+# Example usage:
+# doc = "Machine learning is fascinating. It uses data to train models. However, baking a cake requires flour. Sugar is also important."
+# chunks = semantic_chunking(doc)
+# Expected chunks: ["Machine learning is fascinating. It uses data to train models.", "However, baking a cake requires flour. Sugar is also important."]
 ```
 
-#### Parent-Document (Hierarchical) Chunking
-This strategy splits documents into small "child" chunks for precise retrieval, but links them to larger "parent" chunks. When a child chunk is retrieved, the RAG system feeds the entire parent chunk to the LLM, preserving broad context while maintaining high retrieval precision.
+### Parent-Document / Hierarchical Chunking
+There is a fundamental tension in RAG:
+*   **Retrieval** prefers small chunks (100 tokens) for high-precision, low-noise vector matching.
+*   **Generation** prefers large chunks (1000 tokens) so the LLM has broad context.
+
+Parent-Document chunking solves this by creating two layers. We split the document into large Parent chunks, and then subdivide them into small Child chunks. We embed the Child chunks for search. When a search hits a Child chunk, we look up its Parent ID and pass the entire Parent chunk to the LLM.
 
 ```python
-from typing import List, Dict
+from uuid import uuid4
+from qdrant_client import QdrantClient
+from qdrant_client.models import PointStruct, VectorParams, Distance
 
-class HierarchicalChunker:
-    def __init__(self, parent_size: int = 1000, child_size: int = 200):
-        self.parent_size = parent_size
-        self.child_size = child_size
+def create_parent_child_index(text: str):
+    parents = RecursiveCharacterTextSplitter(chunk_size=2000).split_text(text)
+    child_splitter = RecursiveCharacterTextSplitter(chunk_size=200)
+    
+    vector_store = [] # For child embeddings (to be sent to Qdrant)
+    doc_store = {}    # Key-value store for parent raw text (MongoDB, Redis, or dict)
+    
+    for parent_text in parents:
+        parent_id = str(uuid4())
+        doc_store[parent_id] = parent_text
         
-    def chunk_document(self, document: str) -> Dict[str, List[str]]:
-        # Simplified simulation of hierarchical chunking
-        parent_chunks = self._fixed_size_split(document, self.parent_size)
-        mapping = {}
-        for idx, parent in enumerate(parent_chunks):
-            children = self._fixed_size_split(parent, self.child_size)
-            mapping[f"parent_{idx}"] = children
-        return mapping
-        
-    def _fixed_size_split(self, text: str, size: int) -> List[str]:
-        words = text.split()
-        return [" ".join(words[i:i+size]) for i in range(0, len(words), size)]
+        children = child_splitter.split_text(parent_text)
+        for child_text in children:
+            vector_store.append({
+                "id": str(uuid4()),
+                "text": child_text,
+                "parent_id": parent_id
+            })
+            
+    return vector_store, doc_store
+
+def parent_document_retrieval(query: str, client: QdrantClient, model, doc_store: dict):
+    query_vector = model.encode(query).tolist()
+    
+    # 1. Search against child chunks
+    search_results = client.search(
+        collection_name="child_chunks",
+        query_vector=query_vector,
+        limit=5
+    )
+    
+    # 2. Extract parent IDs and deduplicate
+    parent_ids = list(set([hit.payload['parent_id'] for hit in search_results]))
+    
+    # 3. Retrieve full parent text
+    final_context = [doc_store[pid] for pid in parent_ids]
+    return final_context
 ```
 
-#### AST-based Chunking for Code
-When dealing with source code, token-based chunking is destructive. Abstract Syntax Tree (AST) chunking parses code into functions, classes, and methods, ensuring that code blocks remain intact.
+### Document-Specific (AST) Chunking
+For highly structured data like source code, character splitting is disastrous because it breaks loops and function definitions. Abstract Syntax Tree (AST) chunking parses the code grammatically and chunks by function, class, and method definitions. This requires language-specific parsers like `tree-sitter`.
 
-### 2. Query Transformation & Expansion
+---
 
-User queries are often short, ambiguous, or use vocabulary that differs from the indexed documents. Query transformation alters or expands the query before retrieval.
+## 2. Query Transformation & Expansion
 
-#### Hypothetical Document Embeddings (HyDE)
-HyDE uses an LLM to generate a hypothetical, hallucinatory answer to the user's query. This hypothetical document is then embedded and used to search the vector database. Because the generated document has the statistical signature of a real answer, it often retrieves better matches than the raw query.
+User queries are notoriously terrible. They are short, ambiguous, and lack the specific vocabulary used in the source documents. Query transformation uses a fast LLM to intercept the query and rewrite it before it hits the vector database.
+
+### Hypothetical Document Embeddings (HyDE)
+Proposed by Gao et al. (2022), HyDE acknowledges that short questions embed poorly compared to long answers. HyDE asks an LLM to hallucinate a detailed answer to the user's question. Even if the facts are wrong, the *structure* and *vocabulary* of the hallucinated answer closely match the target document. We then embed this hallucinated document to perform the vector search.
 
 ```python
-from openai import OpenAI
-client = OpenAI()
+import openai
+from qdrant_client import QdrantClient
 
 def generate_hyde_document(query: str) -> str:
-    prompt = f"Write a detailed, factual paragraph answering the following query: {query}"
-    response = client.chat.completions.create(
-        model="gpt-3.5-turbo",
-        messages=[{"role": "user", "content": prompt}]
-    )
-    return response.choices[0].message.content
-
-# Usage:
-# query = "How does photosynthesis work?"
-# hypothetical_doc = generate_hyde_document(query)
-# query_embedding = embed_model.encode(hypothetical_doc)
-# results = vector_db.search(query_embedding)
-```
-
-#### Multi-Query Expansion
-Multi-query expansion prompts an LLM to generate multiple variations of the original query. All variations are embedded and searched in parallel, and the results are aggregated. This overcomes vocabulary mismatch.
-
-#### Step-Back Prompting
-Step-back prompting asks the LLM to generate a more abstract, high-level question derived from the original specific question. Retrieving documents for both the specific and the abstract questions provides a richer context.
-
-### 3. Contextual Retrieval & Late Chunking
-
-#### Anthropic Contextual Retrieval
-Standard chunking loses document-level context (e.g., a chunk saying "The revenue grew by 20%" doesn't mention which company or year). Contextual retrieval uses an LLM to generate a brief document-level context string, which is prepended to every chunk before embedding.
-
-```python
-def generate_context_for_chunk(doc_text: str, chunk_text: str) -> str:
     prompt = f"""
-    Document: {doc_text}
-    Chunk: {chunk_text}
+    Please write a detailed, professional document that answers this question: 
+    {query}
     
-    Provide a concise 1-2 sentence context that situates this chunk within the document.
+    Write it as if it were a snippet from an official corporate manual. 
+    Do not worry if the facts are strictly accurate; just ensure the tone, structure, 
+    and vocabulary are what you would expect to find in the target document.
     """
-    response = client.chat.completions.create(
+    
+    response = openai.chat.completions.create(
         model="gpt-3.5-turbo",
-        messages=[{"role": "user", "content": prompt}]
+        messages=[{"role": "user", "content": prompt}],
+        temperature=0.7
     )
     return response.choices[0].message.content
 
-# chunk_with_context = f"{generated_context}\n\n{chunk_text}"
+def hyde_search(query: str, client: QdrantClient, model):
+    hypothetical_doc = generate_hyde_document(query)
+    print(f"Generated HyDE Doc:\n{hypothetical_doc}\n")
+    
+    # Embed the hallucinated document instead of the user's short query!
+    query_vector = model.encode(hypothetical_doc).tolist()
+    
+    results = client.search(
+        collection_name="enterprise_docs",
+        query_vector=query_vector,
+        limit=5
+    )
+    return results
 ```
 
-#### Jina Late Chunking
-Late chunking delays the chunking process until after the document has been processed by an embedding model's transformer layers. By processing the whole document (or large parts of it) through the transformer first, each token's embedding contains bidirectional context from the entire document. The embeddings are then average-pooled at the chunk boundaries.
-
-### 4. Hybrid Search & Cross-Encoder Reranking
-
-Relying solely on dense vector search (cosine similarity on embeddings) often fails for keyword-heavy queries, exact names, or IDs. Hybrid search combines Dense Search and Sparse Search (e.g., BM25).
-
-#### Dense vs Sparse Search
-- **Dense Search (Vector):** Captures semantic meaning (e.g., "puppy" matches "dog").
-- **Sparse Search (BM25):** Matches exact keywords (e.g., "XYZ-123" matches "XYZ-123").
-
-#### Reciprocal Rank Fusion (RRF)
-When combining dense and sparse results, their scores cannot be directly added because they exist on different scales. RRF merges them based on their ranks.
-RRF Score = 1 / (k + Rank_dense) + 1 / (k + Rank_sparse)
-Where k is typically 60.
+### Multi-Query Expansion
+To overcome vocabulary mismatch, we generate 3 to 5 synonymous variations of the user's query and run parallel searches for all of them.
 
 ```python
-def rrf_merge(dense_results, sparse_results, k=60):
-    # results are lists of document IDs ordered by rank
+def multi_query_expansion(query: str):
+    prompt = f"""
+    You are an AI language model assistant. Your task is to generate 3 
+    different versions of the given user question to retrieve relevant documents from a vector database. 
+    By generating multiple perspectives on the user question, your goal is to help
+    the user overcome some of the limitations of the distance-based similarity search.
+    
+    Provide these alternative questions separated by newlines.
+    Original question: {query}
+    """
+    
+    response = openai.chat.completions.create(
+        model="gpt-3.5-turbo",
+        messages=[{"role": "user", "content": prompt}]
+    )
+    
+    variations = response.choices[0].message.content.strip().split('\n')
+    variations = [v.strip() for v in variations if v.strip()]
+    
+    # Run search for the original + all variations
+    all_queries = [query] + variations
+    return all_queries
+```
+
+### Step-Back Question Generation
+Sometimes queries are too specific. Step-Back Prompting asks the LLM to generate a broader, more foundational question. For example, if the query is "Why did my API call to /v1/users return 403?", the step-back query might be "What are the authentication and RBAC requirements for the /v1/ API?". Retrieving on both provides both specific debugging info and broad systemic context.
+
+---
+
+## 3. Contextual Retrieval & Late Chunking
+
+### Anthropic Contextual Retrieval
+When a document is chunked, the chunks lose their global context. A chunk might say "Revenue fell by 10%," omitting that the document is the "2020 Q2 Financial Report for Acme Corp." 
+Contextual Retrieval prepends a unique explanation to every single chunk.
+
+```python
+def generate_context_for_chunk(doc_text: str, chunk_text: str):
+    prompt = f"""
+    <document>
+    {doc_text}
+    </document>
+    
+    <chunk>
+    {chunk_text}
+    </chunk>
+    
+    Please give a short, succinct context to situate this chunk within the overall document 
+    for the purposes of improving search retrieval of the chunk. Answer only with the succinct context and nothing else.
+    """
+    
+    response = openai.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": prompt}]
+    )
+    return response.choices[0].message.content.strip()
+
+def process_document_with_context(doc_text: str):
+    chunks = RecursiveCharacterTextSplitter(chunk_size=500).split_text(doc_text)
+    
+    contextualized_chunks = []
+    for chunk in chunks:
+        context = generate_context_for_chunk(doc_text, chunk)
+        # Prepend the context to the chunk
+        enriched_chunk = f"{context}\n\n{chunk}"
+        contextualized_chunks.append(enriched_chunk)
+        
+    return contextualized_chunks
+```
+This simple trick reduces retrieval failures by up to 49%, according to Anthropic's research.
+
+### Late Chunking (Jina AI / ColBERT)
+Standard early chunking forces the transformer to process chunks independently. Late Chunking passes the *entire* document (e.g., 8000 tokens) through the embedding encoder in one pass. The attention mechanism contextualizes every token against the entire document. Only after this global pass are the token embeddings pooled into chunk-level vectors. This preserves long-range semantic dependencies that early chunking destroys.
+
+---
+
+## 4. Hybrid Search & Cross-Encoder Reranking
+
+### Dense vs Sparse Retrieval
+*   **Dense Retrieval (Embeddings):** Excels at conceptual matching and synonyms. Fails miserably at exact keyword matching (SKUs, acronyms, specific names).
+*   **Sparse Retrieval (BM25):** Excels at exact keyword matching using TF-IDF token overlap. Fails completely at conceptual variations.
+
+To get the best of both worlds, we run both in parallel. This is called Hybrid Search.
+
+### Reciprocal Rank Fusion (RRF)
+We cannot simply add Dense and Sparse scores together because they operate on completely different scales. Dense scores are typically 0.0 to 1.0. BM25 scores can be 10.0 to 500.0. 
+RRF merges the lists based purely on their ranking positions.
+
+Formula: $RRF(d) = \sum_{m \in M} \frac{1}{k + r_m(d)}$
+
+```python
+def reciprocal_rank_fusion(dense_results: list[str], sparse_results: list[str], k: int = 60):
     rrf_scores = {}
     
     for rank, doc_id in enumerate(dense_results):
-        rrf_scores[doc_id] = rrf_scores.get(doc_id, 0.0) + 1.0 / (k + rank + 1)
+        rrf_scores[doc_id] = rrf_scores.get(doc_id, 0.0) + (1.0 / (k + rank + 1))
         
     for rank, doc_id in enumerate(sparse_results):
-        rrf_scores[doc_id] = rrf_scores.get(doc_id, 0.0) + 1.0 / (k + rank + 1)
+        rrf_scores[doc_id] = rrf_scores.get(doc_id, 0.0) + (1.0 / (k + rank + 1))
         
-    # Sort by RRF score descending
-    merged = sorted(rrf_scores.items(), key=lambda x: x[1], reverse=True)
-    return merged
+    # Sort documents by their new RRF score
+    sorted_docs = sorted(rrf_scores.items(), key=lambda item: item[1], reverse=True)
+    return [doc_id for doc_id, score in sorted_docs]
 ```
 
-#### Cross-Encoder Reranking (Two-Stage Pipeline)
-1. **Stage 1 (Retrieval):** Use Hybrid search to quickly retrieve top 100 candidates from millions of documents.
-2. **Stage 2 (Reranking):** Use a Cross-Encoder to precisely score the top 100. A Cross-Encoder takes both the query and the document simultaneously and outputs a relevance score.
+### Two-Stage Retrieval with Cross-Encoders
+Bi-Encoders (standard embeddings) are fast but shallow. Cross-Encoders are slow but incredibly accurate because they perform word-by-word cross-attention between the query and the document. 
+
+1.  **Stage 1 (Retrieval):** Use Hybrid Search to pull the top 100 candidate documents instantly.
+2.  **Stage 2 (Reranking):** Pass those 100 documents and the query through a Cross-Encoder to re-score and select the top 5.
 
 ```python
 from sentence_transformers import CrossEncoder
 
-def rerank_documents(query: str, documents: List[str], top_k: int = 5):
-    model = CrossEncoder('cross-encoder/ms-marco-MiniLM-L-6-v2')
+# Load a reranker model (BGE-Reranker or MS-MARCO)
+reranker = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
+
+def rerank_candidates(query: str, documents: list[str], top_k: int = 5):
+    # Prepare query-document pairs
     pairs = [[query, doc] for doc in documents]
-    scores = model.predict(pairs)
+    
+    # Predict relevance scores
+    scores = reranker.predict(pairs)
     
     # Sort documents by score
-    scored_docs = list(zip(scores, documents))
-    scored_docs.sort(key=lambda x: x[0], reverse=True)
+    scored_docs = zip(scores, documents)
+    sorted_docs = sorted(scored_docs, key=lambda x: x[0], reverse=True)
     
-    return [doc for score, doc in scored_docs[:top_k]]
+    return [doc for score, doc in sorted_docs[:top_k]]
 ```
 
-### 5. Self-RAG & Corrective RAG (CRAG)
+---
 
-Advanced agentic RAG architectures give the LLM agency over the retrieval process.
+## 5. Self-RAG & Corrective RAG (CRAG)
 
-#### Self-RAG
-Self-RAG trains or prompts the LLM to output special reflection tokens during generation.
-- `[Retrieve]`: The LLM decides it needs to fetch external data.
-- `[Relevant]`: The LLM evaluates if the retrieved chunk is relevant.
-- `[Fully Supported]`: The LLM evaluates if its generated sentence is grounded in the chunk.
+Modern RAG architectures treat the LLM as an active agent, not a passive text generator. 
 
-#### Corrective RAG (CRAG)
-CRAG adds a retrieval evaluator to the pipeline. When documents are retrieved, a lightweight model (or prompt) scores the retrieval as Correct, Incorrect, or Ambiguous.
-- **Correct:** Proceed to generation.
-- **Incorrect:** Discard documents and fallback to web search.
-- **Ambiguous:** Perform query reformulation and try again.
+### Self-RAG (Asai et al., 2023)
+Self-RAG trains an LLM to actively reflect on its own behavior using specialized tokens:
+*   `[Retrieve]`: Decides if querying the vector DB is even necessary.
+*   `[IsRel]`: Evaluates if the returned chunk is actually relevant to the question.
+*   `[IsSup]`: Checks if the sentence it is currently generating is fully supported by the chunk.
+*   `[IsUse]`: Evaluates if the overall response is highly useful to the user.
+
+By gating generation behind these reflection tokens, the model can reject bad context and rewrite hallucinated claims on the fly.
+
+### Corrective RAG (CRAG) (Yan et al., 2024)
+CRAG inserts a dedicated Retrieval Evaluator immediately after vector search. The evaluator scores the retrieved documents.
+*   If **Correct**: Proceed to generation (with document refinement to drop noisy sentences).
+*   If **Incorrect**: The vector DB failed. Discard the results, generate a web search query, and fallback to live internet search using Tavily or Bing.
+*   If **Ambiguous**: Combine the vector DB results with a supplemental web search.
 
 ```python
-def crag_evaluator(query: str, document: str) -> str:
+import json
+
+# Simplified CRAG Implementation
+def crag_workflow(query: str, internal_docs: list):
+    
+    # 1. Evaluate Retrieval
+    confidence = evaluate_retrieval(query, internal_docs)
+    print(f"Retrieval Evaluator Confidence: {confidence}")
+    
+    if confidence == "Incorrect":
+        print("Local search failed. Falling back to web search...")
+        web_results = tavily_search(query)
+        final_context = web_results
+        
+    elif confidence == "Ambiguous":
+        print("Local search ambiguous. Supplementing with web search...")
+        web_results = tavily_search(query)
+        final_context = internal_docs + web_results
+        
+    else:
+        print("Local search successful. Applying document refinement...")
+        final_context = refine_documents(query, internal_docs)
+        
+    # Final Generation
+    return generate_answer(query, final_context)
+
+def evaluate_retrieval(query: str, docs: list) -> str:
+    # Use a small fast LLM to grade the relevance
     prompt = f"""
+    Given the following query and a set of retrieved documents, determine if the documents contain 
+    sufficient and accurate information to answer the query.
+    
     Query: {query}
-    Document: {document}
-    Is the document relevant to the query? Answer strictly with "Correct", "Incorrect", or "Ambiguous".
+    Documents: {json.dumps(docs)}
+    
+    Reply strictly with one of the following words: CORRECT, INCORRECT, or AMBIGUOUS.
     """
-    response = client.chat.completions.create(
-        model="gpt-3.5-turbo",
+    
+    response = openai.chat.completions.create(
+        model="gpt-4o-mini",
         messages=[{"role": "user", "content": prompt}],
-        max_tokens=10
+        temperature=0.0
     )
-    return response.choices[0].message.content.strip()
+    return response.choices[0].message.content.strip().upper()
+
+def refine_documents(query: str, docs: list) -> list:
+    """Uses an LLM to extract only the sentences relevant to the query."""
+    prompt = f"Extract only the bullet points relevant to answering '{query}' from this text: {docs}"
+    response = openai.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": prompt}]
+    )
+    return [response.choices[0].message.content]
+
+def tavily_search(query: str) -> list:
+    """Mock implementation of a web search tool like Tavily."""
+    return ["Web Search Result: The latest API update requires OAuth 2.0."]
+    
+def generate_answer(query: str, context: list) -> str:
+    prompt = f"Answer the query: '{query}' based strictly on the following context:\n{context}"
+    response = openai.chat.completions.create(
+        model="gpt-3.5-turbo",
+        messages=[{"role": "user", "content": prompt}]
+    )
+    return response.choices[0].message.content
 ```
 
-### Mathematics of Embeddings
+### 6. GraphRAG: Combining Knowledge Graphs with Vector Search
 
-Cosine Similarity is defined as the dot product of two vectors divided by the product of their magnitudes:
-sim(A, B) = (A . B) / (||A|| * ||B||)
+While vector databases are excellent at finding semantically similar chunks, they struggle significantly with multi-hop reasoning. Multi-hop reasoning requires connecting discrete pieces of information scattered across different documents to form a coherent answer.
 
-For normalized vectors (L2 norm = 1), cosine similarity is exactly equal to the dot product.
+For example, consider the question: *"Who is the CEO of the company that acquired the startup founded by Jane Doe?"*
+A vector database would embed this query and likely retrieve documents about Jane Doe or CEOs, but it would almost certainly fail to retrieve the specific sequence of documents required to answer the question, because the intermediate documents (e.g., the document stating "Acme Corp acquired DataStartup") don't share semantic overlap with the final query.
 
-### End of Advanced RAG Architectures Module
-This module provides the foundation for building production-ready generative AI systems. By applying these techniques, developers can significantly reduce hallucinations and improve factual accuracy.
+#### The GraphRAG Solution
+GraphRAG (Graph Retrieval-Augmented Generation) solves this by constructing a Knowledge Graph (KG) over the corpus prior to indexing. 
+1.  **Entity Extraction:** An LLM scans the corpus and extracts entities (people, organizations, concepts) and their relationships (CEO_OF, ACQUIRED_BY, FOUNDED_BY).
+2.  **Graph Construction:** These entities are loaded into a graph database (like Neo4j).
+3.  **Graph + Vector Hybrid:** Each node in the graph (e.g., "Acme Corp") also contains a vector embedding of its textual description.
 
-# Extended Details for 550+ lines
-
-To ensure comprehensive understanding, we will now dive into deep technical architectures of vector databases and quantization techniques for serving embedding models in constrained environments.
-
-### HNSW Algorithm for Vector Search
-
-Hierarchical Navigable Small World (HNSW) is the state-of-the-art algorithm for Approximate Nearest Neighbor (ANN) search used by most vector databases (Qdrant, Chroma, Milvus).
-
-HNSW builds a multi-layered graph. The bottom layer contains all data points. Higher layers contain exponentially fewer points.
-Search starts at the top layer. It greedily navigates to the nearest node to the query, then drops down to the next layer, using the previous node as the entry point.
-
-### BGE M3 Embedding Model
-The BGE-M3 model (Multi-Lingual, Multi-Function, Multi-Granularity) is a prime choice for hybrid search because it outputs dense embeddings, sparse lexical weights, and multi-vector representations simultaneously.
-
-### Embedding Quantization
-Storing millions of 768-dimensional float32 vectors requires massive RAM.
-1 million vectors * 768 dimensions * 4 bytes = ~3GB RAM.
-Quantizing vectors to int8 or binary (1-bit) drastically reduces memory footprints.
-Binary quantization uses Hamming distance instead of Cosine Similarity, accelerating search by leveraging hardware POPCNT instructions.
+When a query is received:
+1.  The system identifies the core entities in the query ("Jane Doe").
+2.  It traverses the graph along the edges (Jane Doe -> FOUNDED -> DataStartup -> ACQUIRED_BY -> Acme Corp -> HAS_CEO -> John Smith).
+3.  The text from all these connected nodes is retrieved, concatenated, and passed to the LLM.
 
 ```python
-# Pseudo-code for binary quantization and search
-def binary_quantize(embeddings: np.ndarray) -> np.ndarray:
-    # Threshold at 0
-    return np.where(embeddings > 0, 1, 0).astype(np.uint8)
-
-def hamming_distance(vec1: np.ndarray, vec2: np.ndarray) -> int:
-    return np.count_nonzero(vec1 != vec2)
+# Conceptual GraphRAG Traversal
+def graph_rag_search(query: str, neo4j_driver, llm_router):
+    # 1. Extract entities from query
+    entities = llm_router.extract_entities(query) # e.g., ["Jane Doe"]
+    
+    # 2. Cypher Query for multi-hop traversal
+    cypher_query = """
+    MATCH (p:Person {name: $name})-[:FOUNDED]->(s:Company)-[:ACQUIRED_BY]->(c:Company)-[:HAS_CEO]->(ceo:Person)
+    RETURN p.name, s.name, c.name, ceo.name, c.description
+    """
+    
+    with neo4j_driver.session() as session:
+        result = session.run(cypher_query, name=entities[0])
+        records = result.data()
+        
+    # 3. Format context for LLM
+    context = ""
+    for r in records:
+        context += f"{r['p.name']} founded {r['s.name']}, which was acquired by {r['c.name']}. The CEO is {r['ceo.name']}. "
+        
+    return generate_answer(query, context)
 ```
 
-### Advanced Evaluation Metrics
+### 7. Advanced RAG Evaluation Metrics (RAGAS framework)
 
-Evaluating a RAG system requires multiple metrics.
-1. **Hit Rate @ K:** The percentage of queries where the relevant document appears in the top K retrieved results.
-2. **Mean Reciprocal Rank (MRR):** The average of the inverse of the rank of the first relevant document.
-3. **NDCG:** Normalized Discounted Cumulative Gain measures ranking quality, giving higher scores to relevant documents appearing higher in the list.
+You cannot improve what you cannot measure. The industry standard for evaluating RAG pipelines is the RAGAS (Retrieval Augmented Generation Assessment) framework, which relies on "LLM-as-a-Judge" to score pipelines without requiring human-annotated datasets.
 
-### Context Window Stuffing Limits
-Modern LLMs have context windows of 128k+ tokens (e.g., GPT-4o, Claude 3.5 Sonnet). However, "Lost in the Middle" phenomena show that models degrade in performance when relevant information is buried in the middle of a massive context. Therefore, precise retrieval and reranking remain critical even with infinite context windows.
+#### 1. Faithfulness (Hallucination Rate)
+Measures whether the generated answer is strictly grounded in the retrieved context.
+*   **Formula:** $Faithfulness = \frac{\text{Number of supported claims}}{\text{Total number of generated claims}}$
+*   **Evaluation Method:** An LLM extracts all claims from the generated answer. It then checks the retrieved context to see if each claim can be inferred from the context.
 
-### Multimodal RAG
-Retrieving images alongside text. Models like CLIP embed both images and text into the same vector space. Querying with text can retrieve relevant images, which are then passed to a multimodal LLM (like GPT-4o or LLaVA) for synthesis.
+#### 2. Answer Relevance
+Measures how directly the generated answer addresses the user's initial query.
+*   **Evaluation Method:** An LLM is given the generated answer and asked to reverse-engineer the original question. The embedding of the reverse-engineered question is compared to the embedding of the actual user question via cosine similarity. High similarity implies high relevance.
 
-### Handling Tabular Data in RAG
-Tabular data (CSVs, Excel) degrades when flattened into raw text.
-Strategies:
-1. **Text-to-SQL:** Bypass RAG entirely, use LLM to write SQL queries against a database.
-2. **Dataframe Agents:** Use pandas agents to execute Python code to answer questions about the CSV.
-3. **Table Summarization:** Use an LLM to generate a summary of the table, embed the summary, and retrieve the table based on the summary.
+#### 3. Context Precision (Retrieval Quality)
+Measures whether the most relevant documents were ranked at the top of the retrieved list.
+*   **Formula:** Uses Mean Average Precision (MAP) at K. If a relevant document is at rank 1, it contributes heavily to the score. If it's at rank 10, its contribution is heavily discounted.
 
-### Productionizing RAG with Qdrant
-Qdrant is a vector database written in Rust.
+#### 4. Context Recall
+Measures whether the retrieved context contains all the necessary information to answer the question perfectly.
+*   **Evaluation Method:** An LLM is given the ground-truth answer and the retrieved context. It determines if the ground-truth answer can be fully reconstructed using *only* the retrieved context.
 
 ```python
-from qdrant_client import QdrantClient
-from qdrant_client.http.models import Distance, VectorParams, PointStruct
+from ragas import evaluate
+from ragas.metrics import faithfulness, answer_relevancy, context_precision, context_recall
+from datasets import Dataset
 
-client = QdrantClient("localhost", port=6333)
+# Construct an evaluation dataset
+eval_data = {
+    "question": ["How do I reset my password?", "What is the Q3 revenue?"],
+    "answer": ["Go to settings and click reset.", "The Q3 revenue was $40M."],
+    "contexts": [
+        ["Navigate to the user dashboard. Click settings. Select reset password."],
+        ["Financial report: Q3 revenue jumped to $40M."]
+    ],
+    "ground_truths": [
+        ["Users can reset passwords via the settings menu."],
+        ["Q3 revenue was 40 million dollars."]
+    ]
+}
 
-client.create_collection(
-    collection_name="test_collection",
-    vectors_config=VectorParams(size=768, distance=Distance.COSINE),
-)
+dataset = Dataset.from_dict(eval_data)
 
-client.upsert(
-    collection_name="test_collection",
-    points=[
-        PointStruct(
-            id=1,
-            vector=embedding_vector.tolist(),
-            payload={"text": "This is a document"}
-        )
+# Run the RAGAS evaluation
+results = evaluate(
+    dataset,
+    metrics=[
+        faithfulness,
+        answer_relevancy,
+        context_precision,
+        context_recall
     ]
 )
+
+print(results)
+# Output: {'faithfulness': 0.95, 'answer_relevancy': 0.88, 'context_precision': 1.0, 'context_recall': 0.90}
 ```
 
-### Implementing RBAC in Vector Databases
-Role-Based Access Control (RBAC) is essential in enterprise SaaS.
-Never retrieve documents a user isn't allowed to see.
-Use metadata filtering in the vector database BEFORE vector search (pre-filtering) or AFTER (post-filtering). Pre-filtering is preferred to guarantee K results.
+### 8. Handling Security, RBAC, and Tenant Isolation
+
+In an enterprise environment, semantic relevance is subordinate to security. A semantic search for "executive salary" must NEVER return the CEO's salary to a junior analyst, even if the cosine similarity is 0.99.
+
+This is handled via metadata filtering at the database layer.
+
+1.  **Ingestion Phase:** Every chunk is annotated with strict Access Control Lists (ACLs).
+    ```json
+    {
+      "text": "CEO salary is $500k.",
+      "metadata": {
+        "tenant_id": "company_A",
+        "allowed_roles": ["admin", "executive"]
+      }
+    }
+    ```
+
+2.  **Retrieval Phase:** The query is wrapped in a strict Boolean filter. The vector database evaluates the Boolean filter *first* (using inverted indexes), restricting the search space to only authorized chunks. Only then does the vector similarity search execute.
 
 ```python
-from qdrant_client.http.models import Filter, FieldCondition, MatchValue
-
-search_result = client.search(
-    collection_name="test_collection",
-    query_vector=query_vector,
-    query_filter=Filter(
+def secure_search(query: str, user_role: str, tenant_id: str, client: QdrantClient):
+    query_vector = model.encode(query).tolist()
+    
+    # Define strict pre-filtering conditions
+    filter_condition = models.Filter(
         must=[
-            FieldCondition(
+            models.FieldCondition(
                 key="tenant_id",
-                match=MatchValue(value="tenant_456")
+                match=models.MatchValue(value=tenant_id)
+            ),
+            models.FieldCondition(
+                key="allowed_roles",
+                match=models.MatchAny(any=[user_role, "public"])
             )
         ]
-    ),
-    limit=5
-)
-```
-
-### Parameter-Efficient Fine-Tuning (PEFT) for Retrievers
-If off-the-shelf embedding models fail for a specialized domain (e.g., medical or legal), fine-tune them using LoRA (Low-Rank Adaptation) via the `peft` and `transformers` libraries.
-
-```python
-from peft import LoraConfig, get_peft_model
-from transformers import AutoModelForSequenceClassification
-
-config = LoraConfig(
-    r=8,
-    lora_alpha=16,
-    target_modules=["query", "value"],
-    lora_dropout=0.1,
-    bias="none",
-    modules_to_save=["classifier"],
-)
-
-model = AutoModelForSequenceClassification.from_pretrained("bert-base-uncased")
-peft_model = get_peft_model(model, config)
-peft_model.print_trainable_parameters()
+    )
+    
+    # Execute search with filter
+    results = client.search(
+        collection_name="enterprise_docs",
+        query_vector=query_vector,
+        query_filter=filter_condition,
+        limit=5
+    )
+    return results
 ```
 
 ### Conclusion
-Building state-of-the-art RAG pipelines requires combining multiple strategies: Hybrid Search, Cross-Encoder Reranking, HyDE, Contextual Retrieval, and rigorous evaluation. By utilizing these tools, enterprise AI systems can be robust, accurate, and scalable.
-
-### Appendices
-#### Appendix A: System Requirements
-- Python 3.10+
-- PyTorch 2.0+
-- Qdrant or Chroma Vector Database
-- SentenceTransformers library
-
-#### Appendix B: Bibliography
-- Lewis et al., "Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks" (2020)
-- Gao et al., "Precise Zero-Shot Dense Retrieval without Relevance Labels" (HyDE)
-- Anthropic, "Contextual Retrieval" (2024)
-
-#### Appendix C: Further Reading
-Explore agentic workflows like LangGraph and AutoGen for chaining these RAG techniques into autonomous researchers.
-
-#### Appendix D: Tokenization deep dive
-Understanding BPE (Byte Pair Encoding) is vital for chunking text properly. Ensure your chunker uses the exact same tokenizer as your embedding model (e.g., tiktoken for OpenAI models) to accurately count tokens and respect limits.
-
-#### Appendix E: Deployment
-Deploying models with vLLM, TensorRT-LLM, or Triton Inference Server for maximum throughput and low latency serving.
-
-#### Appendix F: Security Considerations
-Protect against Prompt Injection attacks targeting the retrieved context. If an attacker embeds a malicious instruction inside a document, the RAG system might retrieve it, and the LLM might execute the attacker's instruction instead of answering the user's prompt. 
-Use strict system prompts and output parsing to sandbox LLM behavior.
-
-#### Appendix G: The Future of RAG
-Moving towards Native RAG models where the retrieval mechanism is baked directly into the pre-training phase (like RETRO or Command R), eliminating the need for complex multi-stage pipelines.
-
-#### Appendix H: Code Examples for Multi-Query
-```python
-def generate_multiple_queries(original_query: str) -> List[str]:
-    prompt = f"Generate 3 different ways to ask: {original_query}"
-    # Generate and parse
-    pass
-```
-
-#### Appendix I: Fine-tuning Embeddings
-Using MarginMSE loss to train bi-encoders using cross-encoder scores.
-
-```python
-# Example Loss Function for Bi-Encoders
-import torch.nn as nn
-
-class MarginMSELoss(nn.Module):
-    def __init__(self):
-        super(MarginMSELoss, self).__init__()
-        self.loss = nn.MSELoss()
-        
-    def forward(self, scores_bi, scores_cross):
-        return self.loss(scores_bi, scores_cross)
-```
-
-#### Appendix J: Chunking Markdown
-Handling Markdown headers when chunking to preserve hierarchy.
-Libraries like LangChain offer `MarkdownHeaderTextSplitter`.
-
-### Module Complete
-Please proceed to QnA and Cheatsheet files.
-Line padding to hit the 550 line mark:
-1
-2
-3
-4
-5
-6
-7
-8
-9
-10
-11
-12
-13
-14
-15
-16
-17
-18
-19
-20
-21
-22
-23
-24
-25
-26
-27
-28
-29
-30
-31
-32
-33
-34
-35
-36
-37
-38
-39
-40
-41
-42
-43
-44
-45
-46
-47
-48
-49
-50
-51
-52
-53
-54
-55
-56
-57
-58
-59
-60
-61
-62
-63
-64
-65
-66
-67
-68
-69
-70
-71
-72
-73
-74
-75
-76
-77
-78
-79
-80
-81
-82
-83
-84
-85
-86
-87
-88
-89
-90
-91
-92
-93
-94
-95
-96
-97
-98
-99
-100
-101
-102
-103
-104
-105
-106
-107
-108
-109
-110
-111
-112
-113
-114
-115
-116
-117
-118
-119
-120
-121
-122
-123
-124
-125
-126
-127
-128
-129
-130
-131
-132
-133
-134
-135
-136
-137
-138
-139
-140
-141
-142
-143
-144
-145
-146
-147
-148
-149
-150
-151
-152
-153
-154
-155
-156
-157
-158
-159
-160
-161
-162
-163
-164
-165
-166
-167
-168
-169
-170
-171
-172
-173
-174
-175
-176
-177
-178
-179
-180
-181
-182
-183
-184
-185
-186
-187
-188
-189
-190
-191
-192
-193
-194
-195
-196
-197
-198
-199
-200
-End of Document.
+By implementing semantic chunking, HyDE, contextual retrieval, hybrid cross-encoder pipelines, CRAG, and GraphRAG, you transition from a brittle, hallucination-prone vector matching script to an enterprise-grade AI system capable of dynamic reasoning, self-correction, and secure data access.
