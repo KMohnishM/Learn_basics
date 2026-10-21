@@ -1,76 +1,31 @@
-# Apache Kafka Curriculum
+# Apache Kafka
 
-Welcome to the Apache Kafka learning path. This curriculum is designed to take you from fundamentals to advanced distributed systems concepts.
+A practical, production-focused curriculum covering Apache Kafka from log-centric storage internals and KRaft mode through Java/Python clients, exactly-once transactions, Spring Kafka, Kafka Streams, and cluster operations.
 
 ## Module Map
 
-1. **01 Foundations**: Core architecture, Log-centric storage, Brokers, Topics, Partitions, ISRs, and KRaft vs Zookeeper.
-2. **02 Producers**: RecordAccumulator, Serializers, Partitioners, Acknowledgements, Retries, Idempotence, compression.
-3. **03 Consumers**: Consumer Groups, Offsets, Rebalancing, Fetch loops, Commit strategies.
-4. **04 Kafka Connect**: Source and Sink connectors, Converters, Transforms, Distributed mode.
-5. **05 Kafka Streams**: Topologies, KStream/KTable, State Stores, Exactly-once semantics.
-6. **06 Operations & Tuning**: Monitoring, Security (SASL/SSL), Partition Reassignment, Tiered Storage.
+| Module | Topic | Key Concepts |
+|--------|-------|-------------|
+| [01_foundations](./01_foundations/) | Foundations & KRaft | Commit log, brokers, topics, partitions, ISR, KRaft mode, `.log`/`.index` segments, zero-copy I/O, Docker Compose lab |
+| [02_producers](./02_producers/) | Producers | RecordAccumulator, batching, `murmur2` & sticky partitioning, `acks`, idempotence, compression, Java & Python producers |
+| [03_consumers](./03_consumers/) | Consumers | Consumer groups, `poll()` loop, manual commits, `ConsumerRebalanceListener`, `CooperativeStickyAssignor`, DLQ, multithreading |
+| [04_reliability](./04_reliability/) | Reliability & EOS | Durability math, High Watermark vs LEO, Exactly-Once Semantics (EOS), `sendOffsetsToTransaction`, poison pills, lag |
+| [05_kafka_streams](./05_kafka_streams/) | Kafka Streams & Spring | `KStream`, `KTable`, `GlobalKTable`, RocksDB state stores, windowing, joins, `TopologyTestDriver`, Spring for Apache Kafka |
+| [06_operations](./06_operations/) | Operations & Ecosystem | Schema Registry, CLI reference, partition reassignment, Prometheus/JMX monitoring, Kafka Connect, Debezium CDC, MirrorMaker 2 |
 
-## Study Path
+## Recommended Study Order
 
-Start with Foundations to understand the immutable log concept. Then move to Producers to understand how data gets into Kafka. Following that, study Consumers to see how data is read. Once the core clients are understood, move to the ecosystem (Connect and Streams), and finish with Operations.
-
-## Docker Compose KRaft Setup
-
-To run Kafka locally without Zookeeper, use KRaft mode. Create a `docker-compose.yml` file:
-
-```yaml
-version: '3'
-services:
-  kafka:
-    image: confluentinc/cp-kafka:7.4.0
-    hostname: kafka
-    container_name: kafka
-    ports:
-      - "9092:9092"
-    environment:
-      KAFKA_NODE_ID: 1
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: 'CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT'
-      KAFKA_ADVERTISED_LISTENERS: 'PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092'
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
-      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
-      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
-      KAFKA_PROCESS_ROLES: 'broker,controller'
-      KAFKA_CONTROLLER_QUORUM_VOTERS: '1@kafka:29093'
-      KAFKA_LISTENERS: 'PLAINTEXT://kafka:29092,CONTROLLER://kafka:29093,PLAINTEXT_HOST://0.0.0.0:9092'
-      KAFKA_INTER_BROKER_LISTENER_NAME: 'PLAINTEXT'
-      KAFKA_CONTROLLER_LISTENER_NAMES: 'CONTROLLER'
-      KAFKA_LOG_DIRS: '/tmp/kraft-combined-logs'
-      CLUSTER_ID: 'MkU3OEVBNTcwNTJENDM2Qk'
+```
+1. Foundations       -- understand the immutable commit log, partitions, and spin up local KRaft Docker lab
+2. Producers         -- build runnable Java & Python producers with batching, acks, and idempotence
+3. Consumers         -- master the poll loop, manual offset commits, rebalance listeners, and DLQs
+4. Reliability       -- implement end-to-end Exactly-Once Semantics (EOS) and idempotent consumers
+5. Kafka Streams     -- write stateful windowed topologies, joins, and Spring Boot Kafka apps
+6. Operations        -- manage Schema Registry, consumer lag, Debezium CDC, and production tuning
 ```
 
-Run it using:
-```bash
-docker-compose up -d
-```
+## Prerequisites
 
-## Python Client Setup
-
-We will use `confluent-kafka-python`, the official librdkafka wrapper.
-
-```bash
-pip install confluent-kafka
-```
-
-Example Producer:
-```python
-from confluent_kafka import Producer
-
-conf = {'bootstrap.servers': 'localhost:9092'}
-p = Producer(conf)
-
-def delivery_report(err, msg):
-    if err is not None:
-        print(f"Delivery failed: {err}")
-    else:
-        print(f"Delivered to {msg.topic()} [{msg.partition()}]")
-
-p.produce('my-topic', b'my_value', callback=delivery_report)
-p.flush()
-```
+- Docker and Docker Compose (for the local KRaft + Schema Registry + AKHQ lab in Module 1)
+- JDK 17+ and Maven/Gradle (for Java `kafka-clients`, Kafka Streams, and Spring Kafka examples)
+- Python 3.10+ with `confluent-kafka` (for Python producer/admin examples)
